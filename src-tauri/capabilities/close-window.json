@@ -1,0 +1,5 @@
+{
+  "identifier": "close-window",
+  "windows": ["main"],
+  "permissions": ["core:window:allow-destroy"]
+}
