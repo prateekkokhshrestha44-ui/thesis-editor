@@ -33,6 +33,63 @@ const latex = StreamLanguage.define(stex);
 const folderOf = (file: string) => file.replace(/[\\/][^\\/]*$/, "");
 const nameOf = (file: string) => file.split(/[\\/]/).pop() ?? file;
 
+type Item = { label: string; keys?: string; run: () => void; off?: boolean; checked?: boolean };
+type Menu = { name: string; items: (Item | "line")[]; grid?: boolean };
+
+// The row of drop-down menus
+function MenuBar({ menus }: { menus: Menu[] }) {
+  const [openName, setOpenName] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!openName) return;
+    const onKey = (e: KeyboardEvent) => {
+      // any shortcut or Escape closes the menu
+      if (e.key === "Escape" || e.ctrlKey) setOpenName(null);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [openName]);
+
+  return (
+    <div className="menubar">
+      {openName && <div className="backdrop" onClick={() => setOpenName(null)} />}
+      {menus.map((menu) => (
+        <div className="menu" key={menu.name}>
+          <button
+            className={openName === menu.name ? "title open" : "title"}
+            onClick={() => setOpenName(openName === menu.name ? null : menu.name)}
+            onMouseEnter={() => openName && setOpenName(menu.name)}
+          >
+            {menu.name}
+          </button>
+          {openName === menu.name && (
+            <div className={menu.grid ? "dropdown grid" : "dropdown"}>
+              {menu.items.map((item, index) =>
+                item === "line" ? (
+                  <hr key={index} />
+                ) : (
+                  <button
+                    key={item.label}
+                    disabled={item.off}
+                    onClick={() => {
+                      setOpenName(null);
+                      item.run();
+                    }}
+                  >
+                    {!menu.grid && <span className="tick">{item.checked ? "✓" : ""}</span>}
+                    <span className="label">{item.label}</span>
+                    {item.keys && <span className="keys">{item.keys}</span>}
+                  </button>
+                ),
+              )}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 // A setting that is remembered between sessions
 function useSetting<T>(key: string, initial: T) {
   const [value, setValue] = useState<T>(() => {
@@ -280,6 +337,82 @@ export default function App() {
     }
   };
 
+  const insert = (template: string) => edit((v) => insertSnippet(v, template));
+
+  const menus: Menu[] = [
+    {
+      name: "File",
+      items: [
+        { label: "New", keys: "Ctrl+N", run: newFile, off: busy },
+        { label: "Open...", keys: "Ctrl+O", run: openFile, off: busy },
+        "line",
+        { label: "Save", keys: "Ctrl+S", run: () => saveFile() },
+        { label: "Save As...", keys: "Ctrl+Shift+S", run: () => saveFile(true) },
+      ],
+    },
+    {
+      name: "Edit",
+      items: [
+        { label: "Undo", keys: "Ctrl+Z", run: edit(undo) },
+        { label: "Redo", keys: "Ctrl+Y", run: edit(redo) },
+        "line",
+        { label: "Find / Replace", keys: "Ctrl+F", run: edit(openSearchPanel) },
+        { label: "Comment / Uncomment", keys: "Ctrl+/", run: edit(toggleComment) },
+      ],
+    },
+    {
+      name: "Insert",
+      items: [
+        { label: "Section", run: insert(SNIPPETS.section) },
+        { label: "Subsection", run: insert(SNIPPETS.subsection) },
+        { label: "Slide", run: insert(SNIPPETS.slide) },
+        "line",
+        { label: "Bulleted list", run: insert(SNIPPETS.bullets) },
+        { label: "Numbered list", run: insert(SNIPPETS.numbers) },
+        "line",
+        { label: "Equation", run: insert(SNIPPETS.equation) },
+        { label: "Table", run: insert(SNIPPETS.table) },
+        { label: "Figure...", run: insertFigure },
+      ],
+    },
+    {
+      name: "Format",
+      items: [
+        { label: "Bold", keys: "Ctrl+B", run: edit((v) => wrap(v, "textbf")) },
+        { label: "Italic", keys: "Ctrl+I", run: edit((v) => wrap(v, "textit")) },
+        { label: "Underline", run: edit((v) => wrap(v, "underline")) },
+      ],
+    },
+    {
+      name: "Symbols",
+      grid: true,
+      items: SYMBOLS.map((name) => ({
+        label: `\\${name}`,
+        run: edit((v) => insertSymbol(v, name)),
+      })),
+    },
+    {
+      name: "View",
+      items: [
+        { label: "Outline", checked: showOutline, run: () => setShowOutline(!showOutline) },
+        { label: "PDF preview", checked: showPreview, run: () => setShowPreview(!showPreview) },
+        "line",
+        { label: "Dark theme", checked: dark, run: () => setDark(!dark) },
+        { label: "Wrap long lines", checked: lineWrap, run: () => setLineWrap(!lineWrap) },
+        "line",
+        { label: "Larger text", run: () => setFontSize(Math.min(28, fontSize + 1)) },
+        { label: "Smaller text", run: () => setFontSize(Math.max(10, fontSize - 1)) },
+      ],
+    },
+    {
+      name: "Build",
+      items: [
+        { label: "Compile", keys: "Ctrl+Enter", run: compile, off: busy },
+        { label: "Auto-compile", checked: auto, run: () => setAuto(!auto) },
+      ],
+    },
+  ];
+
   const columns = [showOutline && "200px", "minmax(0, 1fr)", showPreview && "minmax(0, 1fr)"]
     .filter(Boolean)
     .join(" ");
@@ -287,55 +420,12 @@ export default function App() {
   return (
     <div className={dark ? "app dark" : "app"}>
       <header>
-        <button onClick={newFile} disabled={busy} title="Ctrl+N">New</button>
-        <button onClick={openFile} disabled={busy} title="Ctrl+O">Open</button>
-        <button onClick={() => saveFile()} title="Ctrl+S">Save</button>
-        <button onClick={() => saveFile(true)} title="Ctrl+Shift+S">Save As</button>
-        <button className="primary" onClick={compile} disabled={busy} title="Ctrl+Enter">Compile</button>
-        <label>
-          <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} />
-          Auto-compile
-        </label>
+        <MenuBar menus={menus} />
         <span className="file">{path ?? "Untitled"}{dirty ? " *" : ""}</span>
-        <button onClick={() => setShowOutline(!showOutline)}>Outline</button>
-        <button onClick={() => setShowPreview(!showPreview)}>Preview</button>
-        <button onClick={() => setDark(!dark)}>{dark ? "Light" : "Dark"}</button>
+        <button className="primary" onClick={compile} disabled={busy} title="Ctrl+Enter">
+          {busy ? "Compiling..." : "▶ Compile"}
+        </button>
       </header>
-
-      <div className="toolbar">
-        <button onClick={edit(undo)} title="Ctrl+Z">Undo</button>
-        <button onClick={edit(redo)} title="Ctrl+Y">Redo</button>
-        <button onClick={edit(openSearchPanel)} title="Ctrl+F">Find / Replace</button>
-        <button onClick={edit(toggleComment)} title="Ctrl+/">Comment</button>
-        <i />
-        <button onClick={edit((v) => wrap(v, "textbf"))} title="Bold (Ctrl+B)"><b>B</b></button>
-        <button onClick={edit((v) => wrap(v, "textit"))} title="Italic (Ctrl+I)"><em>I</em></button>
-        <button onClick={edit((v) => wrap(v, "underline"))} title="Underline"><u>U</u></button>
-        <i />
-        <button onClick={edit((v) => insertSnippet(v, SNIPPETS.section))}>Section</button>
-        <button onClick={edit((v) => insertSnippet(v, SNIPPETS.subsection))}>Subsection</button>
-        <button onClick={edit((v) => insertSnippet(v, SNIPPETS.bullets))}>Bullets</button>
-        <button onClick={edit((v) => insertSnippet(v, SNIPPETS.numbers))}>Numbering</button>
-        <button onClick={edit((v) => insertSnippet(v, SNIPPETS.equation))}>Equation</button>
-        <button onClick={edit((v) => insertSnippet(v, SNIPPETS.table))}>Table</button>
-        <button onClick={insertFigure}>Figure</button>
-        <button onClick={edit((v) => insertSnippet(v, SNIPPETS.slide))}>Slide</button>
-        <select
-          value=""
-          onChange={(e) => {
-            if (viewRef.current) insertSymbol(viewRef.current, e.target.value);
-          }}
-        >
-          <option value="" disabled>Symbols</option>
-          {SYMBOLS.map((name) => (
-            <option key={name} value={name}>\{name}</option>
-          ))}
-        </select>
-        <i />
-        <button onClick={() => setFontSize(Math.max(10, fontSize - 1))}>A−</button>
-        <button onClick={() => setFontSize(Math.min(28, fontSize + 1))}>A+</button>
-        <button onClick={() => setLineWrap(!lineWrap)}>{lineWrap ? "Wrap: on" : "Wrap: off"}</button>
-      </div>
 
       <main style={{ gridTemplateColumns: columns }}>
         {showOutline && (
@@ -404,7 +494,7 @@ export default function App() {
       </main>
 
       <footer>
-        <span>{status}</span>
+        <span>{status}{auto ? " · Auto-compile on" : ""}</span>
         <span>Line {cursor.line}, column {cursor.column} · about {words} words</span>
       </footer>
     </div>

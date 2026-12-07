@@ -32,12 +32,11 @@ body { font-family: "Segoe UI", sans-serif; }
   color-scheme: dark;
 }
 
-header, .toolbar, footer {
+header, footer {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
+  gap: 8px;
+  padding: 4px 8px;
   border-bottom: 1px solid var(--line);
   font-size: 13px;
 }
@@ -49,22 +48,78 @@ footer {
   color: var(--soft);
 }
 
-header button, .toolbar button, .toolbar select, .error button {
+.menubar { display: flex; }
+.menu { position: relative; }
+
+.menu button {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.menu .title { padding: 6px 10px; border-radius: 5px; }
+.menu .title:hover, .menu .title.open { background: var(--button); }
+
+/* the backdrop closes the menu when you click anywhere else, including the PDF */
+.backdrop { position: fixed; inset: 0; z-index: 10; }
+.menubar .menu { z-index: 11; }
+
+.dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 230px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.dropdown button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 5px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.dropdown button:hover:not(:disabled) { background: #2563eb; color: #fff; }
+.dropdown button:disabled { opacity: 0.45; cursor: default; }
+.dropdown .tick { width: 12px; }
+.dropdown .label { flex: 1; }
+.dropdown .keys { opacity: 0.6; font-size: 12px; }
+.dropdown hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+
+.dropdown.grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  min-width: 400px;
+}
+
+.dropdown.grid button { padding: 5px; }
+
+header button.primary {
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 5px;
+  background: #2563eb;
+  color: #fff;
+  cursor: pointer;
+}
+
+header button.primary:disabled { opacity: 0.6; cursor: default; }
+.error button {
   padding: 4px 10px;
   border: 0;
   border-radius: 5px;
   background: var(--button);
   color: var(--text);
   cursor: pointer;
-}
-
-header button.primary { background: #2563eb; color: #fff; }
-header button:disabled { opacity: 0.5; cursor: default; }
-
-.toolbar i {
-  width: 1px;
-  height: 18px;
-  background: var(--line);
 }
 
 .file {
