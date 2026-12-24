@@ -214,3 +214,58 @@ header button.secondary {
 }
 
 header button.secondary:disabled { opacity: 0.45; cursor: default; }
+
+/* PDF preview with clickable pages */
+.preview { display: flex; flex-direction: column; }
+.pdfview { display: flex; flex-direction: column; flex: 1; min-height: 0; height: 100%; }
+
+.pdfbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.pdfbar .space { flex: 1; }
+.pdfbar .hint { color: var(--soft); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.pdfbar button {
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--button);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.pages {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 0;
+  background: #7a7a7a;
+}
+
+.page {
+  position: relative;
+  margin: 0 auto 12px;
+  background: #fff;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);
+}
+
+.marker {
+  position: absolute;
+  border-radius: 3px;
+  background: rgba(255, 214, 0, 0.45);
+  outline: 2px solid rgba(255, 140, 0, 0.9);
+  pointer-events: none;
+  animation: fade 3.5s ease-out forwards;
+}
+
+@keyframes fade {
+  0%, 60% { opacity: 1; }
+  100% { opacity: 0; }
+}

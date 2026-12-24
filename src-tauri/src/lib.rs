@@ -51,11 +51,20 @@ fn prepare_cache(app: &tauri::AppHandle) -> Option<PathBuf> {
     Some(cache)
 }
 
-fn tectonic(tex: &Path, cache: Option<&Path>, offline: bool) -> Result<std::process::Output, String> {
+fn tectonic(
+    tex: &Path,
+    cache: Option<&Path>,
+    offline: bool,
+    synctex: bool,
+) -> Result<std::process::Output, String> {
     let folder = tex.parent().ok_or("The file has no parent folder")?;
     let mut command = Command::new(tectonic_program());
     if offline {
         command.arg("--only-cached");
+    }
+    if synctex {
+        // lets a click on the PDF find its place in the source
+        command.arg("--synctex");
     }
     command.arg(tex).current_dir(folder);
     if let Some(cache) = cache {
@@ -78,7 +87,16 @@ fn run_tectonic(path: String, cache: Option<PathBuf>) -> Result<Vec<u8>, String>
     let tex = PathBuf::from(&path);
 
     // Try with the packages already on this computer, so it works without internet
-    let mut output = tectonic(&tex, cache.as_deref(), true)?;
+    let mut synctex = true;
+    let mut output = tectonic(&tex, cache.as_deref(), true, synctex)?;
+    if !output.status.success() {
+        // An older compiler may not know --synctex. Compile without it then.
+        let log = String::from_utf8_lossy(&output.stderr);
+        if log.contains("--synctex") && (log.contains("unexpected argument") || log.contains("wasn't expected") || log.contains("unrecognized")) {
+            synctex = false;
+            output = tectonic(&tex, cache.as_deref(), true, synctex)?;
+        }
+    }
     if !output.status.success() {
         let log = String::from_utf8_lossy(&output.stderr);
         // A plain mistake in the document is reported at once. Anything else may be
@@ -86,7 +104,7 @@ fn run_tectonic(path: String, cache: Option<PathBuf>) -> Result<Vec<u8>, String>
         let document_error = log.contains("halted on potentially-recoverable error")
             && !log.contains("not found");
         if !document_error {
-            output = tectonic(&tex, cache.as_deref(), false)?;
+            output = tectonic(&tex, cache.as_deref(), false, synctex)?;
         }
     }
 
@@ -107,6 +125,18 @@ async fn compile_tex(app: tauri::AppHandle, path: String) -> Result<Response, St
     .await
     .map_err(|e| e.to_string())??;
     Ok(Response::new(pdf))
+}
+
+// The data that links the PDF to the source, if the compiler wrote it
+#[tauri::command]
+fn read_synctex(path: String) -> Result<Response, String> {
+    let tex = PathBuf::from(path);
+    for extension in ["synctex.gz", "synctex"] {
+        if let Ok(bytes) = std::fs::read(tex.with_extension(extension)) {
+            return Ok(Response::new(bytes));
+        }
+    }
+    Err("No position data".into())
 }
 
 #[tauri::command]
@@ -151,7 +181,8 @@ pub fn run() {
             compile_tex,
             import_zip,
             open_folder,
-            copy_pdf
+            copy_pdf,
+            read_synctex
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

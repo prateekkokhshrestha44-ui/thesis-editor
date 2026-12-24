@@ -11,6 +11,8 @@ import { EditorView, keymap } from "@codemirror/view";
 import { undo, redo, toggleComment } from "@codemirror/commands";
 import { openSearchPanel } from "@codemirror/search";
 import { countWords, explain, outline } from "./latex";
+import PdfView, { type Marker } from "./PdfView";
+import { forward, parseSynctex, pathOf, reverse, tagsOf, type Sync } from "./synctex";
 import { SNIPPETS, SYMBOLS, completions, insertSnippet, insertSymbol, wrap } from "./editing";
 import "./App.css";
 
@@ -130,7 +132,8 @@ export default function App() {
   const [savedContent, setSavedContent] = useState(STARTER);
   const [path, setPath] = useState<string | null>(null);
   const [docId, setDocId] = useState(0);
-  const [pdfUrl, setPdfUrl] = useState<string | null>(null);
+  const [pdfData, setPdfData] = useState<Uint8Array | null>(null);
+  const [marker, setMarker] = useState<Marker | null>(null);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("Ready");
   const [busy, setBusy] = useState(false);
@@ -146,6 +149,7 @@ export default function App() {
 
   const viewRef = useRef<EditorView | null>(null);
   const pendingLine = useRef(0);
+  const sync = useRef<{ data: Sync; folder: string } | null>(null); // links PDF and source
   const pdfSource = useRef<string | null>(null); // the .tex file the shown PDF came from
   const mainTex = useRef<string | null>(null);
   const bibKeys = useRef<string[]>([]);
@@ -208,13 +212,6 @@ export default function App() {
     };
   }, []);
 
-  // Free the old preview when a new one replaces it
-  useEffect(() => {
-    return () => {
-      if (pdfUrl) URL.revokeObjectURL(pdfUrl);
-    };
-  }, [pdfUrl]);
-
   // Saves the document. Returns its path, or null if cancelled or failed.
   const saveFile = useCallback(
     async (saveAs = false) => {
@@ -262,7 +259,7 @@ export default function App() {
     mainTex.current = null;
     setProject(null);
     show(null, STARTER);
-    setPdfUrl(null);
+    setPdfData(null);
     setStatus("New document");
   }, []);
 
@@ -276,7 +273,7 @@ export default function App() {
       show(selected, raw.replace(/\r\n/g, "\n"));
       if (selected.endsWith(".tex")) {
         mainTex.current = selected;
-        setPdfUrl(null);
+        setPdfData(null);
       }
       setStatus("Opened");
     } catch (e) {
@@ -312,7 +309,7 @@ export default function App() {
       const raw = await invoke<string>("open_file", { path: fullPath(root, first) });
       setProject({ root, files, main });
       show(fullPath(root, first), raw.replace(/\r\n/g, "\n"));
-      setPdfUrl(null);
+      setPdfData(null);
       setStatus(`Project folder: ${root}`);
     } catch (e) {
       setError(String(e));
@@ -351,10 +348,26 @@ export default function App() {
     setStatus(`Main file: ${file}`);
   };
 
+  // Reads the position data the compiler wrote next to the PDF
+  const loadSync = async (target: string) => {
+    try {
+      const bytes = new Uint8Array(await invoke<ArrayBuffer>("read_synctex", { path: target }));
+      const zipped = bytes[0] === 0x1f && bytes[1] === 0x8b;
+      const text = zipped
+        ? await new Response(
+            new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip")),
+          ).text()
+        : new TextDecoder().decode(bytes);
+      sync.current = { data: parseSynctex(text), folder: folderOf(target) };
+    } catch {
+      sync.current = null; // the PDF still works, only jumping does not
+    }
+  };
+
   // Copies the PDF that was just compiled to a place the user picks
   const savePdf = async () => {
     const source = pdfSource.current;
-    if (!source || !pdfUrl) return;
+    if (!source || !pdfData) return;
     try {
       const name = nameOf(source).replace(/\.tex$/i, "") + ".pdf";
       const target = await save({
@@ -367,6 +380,36 @@ export default function App() {
     } catch (e) {
       setStatus(`Could not save the PDF: ${e}`);
     }
+  };
+
+  // The code line that a click on the PDF points to
+  const pickFromPdf = (page: number, x: number, y: number) => {
+    const known = sync.current;
+    if (!known) return setStatus("Jumping needs a fresh compile first");
+    const hit = reverse(known.data, page, x, y);
+    const file = hit && pathOf(known.data, hit.tag, known.folder);
+    if (!hit || !file) return setStatus("Nothing to jump to there");
+    const name = file.replace(/\\/g, "/");
+    if (project) {
+      // match by the end of the path, in case the compiler spells the folder differently
+      const lower = name.toLowerCase();
+      const entry = project.files
+        .filter((f) => lower.endsWith("/" + f.toLowerCase()))
+        .sort((x, y) => y.length - x.length)[0];
+      if (entry) return void openInProject(entry, hit.line);
+    }
+    if (path && nameOf(path).toLowerCase() === nameOf(name).toLowerCase()) goToLine(hit.line);
+    else setStatus(`That text comes from ${nameOf(name)}. Open its folder (File > Open folder) to jump there.`);
+  };
+
+  // The place in the PDF that the cursor line produced
+  const jumpToPdf = () => {
+    const known = sync.current;
+    if (!known || !pdfData) return setStatus("Compile first, then jump to the PDF");
+    if (!path) return;
+    const spot = forward(known.data, tagsOf(known.data, path, known.folder), cursor.line);
+    if (!spot) return setStatus("This line does not appear in the PDF");
+    setMarker({ ...spot, id: Date.now() });
   };
 
   const compile = useCallback(async () => {
@@ -386,7 +429,8 @@ export default function App() {
       if (!target) throw "Open a .tex file to compile.";
       setStatus("Compiling...");
       const bytes = await invoke<ArrayBuffer>("compile_tex", { path: target });
-      setPdfUrl(URL.createObjectURL(new Blob([bytes], { type: "application/pdf" })));
+      await loadSync(target);
+      setPdfData(new Uint8Array(bytes));
       pdfSource.current = target;
       setError("");
       setStatus("Compiled");
@@ -416,13 +460,14 @@ export default function App() {
       else if (key === "enter") compile();
       else if (key === "o" && !busy) openFile();
       else if (key === "n" && !busy) newFile();
+      else if (key === "j") jumpToPdf();
       else return;
       e.preventDefault();
       e.stopPropagation();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [saveFile, compile, openFile, newFile, busy]);
+  }, [saveFile, compile, openFile, newFile, busy, jumpToPdf]);
 
   const goToLine = (number: number) => {
     const view = viewRef.current;
@@ -500,7 +545,7 @@ export default function App() {
         "line",
         { label: "Save", keys: "Ctrl+S", run: () => saveFile() },
         { label: "Save As...", keys: "Ctrl+Shift+S", run: () => saveFile(true) },
-        { label: "Save PDF...", run: savePdf, off: !pdfUrl || busy },
+        { label: "Save PDF...", run: savePdf, off: !pdfData || busy },
       ],
     },
     {
@@ -562,6 +607,8 @@ export default function App() {
       items: [
         { label: "Compile", keys: "Ctrl+Enter", run: compile, off: busy },
         { label: "Auto-compile", checked: auto, run: () => setAuto(!auto) },
+        "line",
+        { label: "Jump to PDF", keys: "Ctrl+J", run: jumpToPdf, off: !pdfData },
       ],
     },
     {
@@ -583,7 +630,7 @@ export default function App() {
       <header>
         <MenuBar menus={menus} />
         <span className="file">{path ?? "Untitled"}{dirty ? " *" : ""}</span>
-        <button className="secondary" onClick={savePdf} disabled={!pdfUrl || busy} title="Save the PDF">
+        <button className="secondary" onClick={savePdf} disabled={!pdfData || busy} title="Save the PDF">
           Save PDF
         </button>
         <button className="primary" onClick={compile} disabled={busy} title="Ctrl+Enter">
@@ -675,8 +722,8 @@ export default function App() {
                   <pre>{error}</pre>
                 )}
               </div>
-            ) : pdfUrl ? (
-              <iframe src={pdfUrl} title="PDF preview" />
+            ) : pdfData ? (
+              <PdfView data={pdfData} marker={marker} onPick={pickFromPdf} onJump={jumpToPdf} />
             ) : (
               <p>Press Compile to see your PDF.</p>
             )}
