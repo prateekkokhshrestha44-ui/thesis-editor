@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open, save, confirm } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import CodeMirror from "@uiw/react-codemirror";
 import { StreamLanguage } from "@codemirror/language";
 import { stex } from "@codemirror/legacy-modes/mode/stex";
@@ -28,10 +29,24 @@ Start writing here.
 \\end{document}
 `;
 
+const WEBSITE = "https://prateekkokhshrestha44-ui.github.io/thesis-editor-download/";
+const ISSUES = "https://github.com/prateekkokhshrestha44-ui/thesis-editor-download/issues";
+
 const filters = [{ name: "LaTeX", extensions: ["tex", "bib"] }];
 const latex = StreamLanguage.define(stex);
 const folderOf = (file: string) => file.replace(/[\\/][^\\/]*$/, "");
 const nameOf = (file: string) => file.split(/[\\/]/).pop() ?? file;
+
+// A project is a folder of files with one main file that gets compiled
+type Project = { root: string; files: string[]; main: string | null };
+
+const sepOf = (root: string) => (root.includes("\\") ? "\\" : "/");
+const fullPath = (root: string, file: string) =>
+  root + sepOf(root) + file.split("/").join(sepOf(root));
+const inProject = (root: string, file: string) =>
+  file.startsWith(root + sepOf(root))
+    ? file.slice(root.length + 1).replace(/\\/g, "/")
+    : null;
 
 type Item = { label: string; keys?: string; run: () => void; off?: boolean; checked?: boolean };
 type Menu = { name: string; items: (Item | "line")[]; grid?: boolean };
@@ -127,7 +142,11 @@ export default function App() {
   const [showPreview, setShowPreview] = useSetting("preview", true);
   const [auto, setAuto] = useSetting("autoCompile", false);
 
+  const [project, setProject] = useState<Project | null>(null);
+
   const viewRef = useRef<EditorView | null>(null);
+  const pendingLine = useRef(0);
+  const pdfSource = useRef<string | null>(null); // the .tex file the shown PDF came from
   const mainTex = useRef<string | null>(null);
   const bibKeys = useRef<string[]>([]);
   const lastAuto = useRef("");
@@ -157,18 +176,25 @@ export default function App() {
     [lineWrap],
   );
 
-  // Reads citation keys from the .bib file named in the document
+  // Reads citation keys from every .bib file in the project,
+  // or from the one named in the document
   const bibName = content.match(/\\bibliography\{([^},]+)/)?.[1];
   useEffect(() => {
     bibKeys.current = [];
-    if (!path || !bibName) return;
-    const sep = path.includes("\\") ? "\\" : "/";
-    invoke<string>("open_file", { path: `${folderOf(path)}${sep}${bibName}.bib` })
-      .then((bib) => {
-        bibKeys.current = [...bib.matchAll(/@\w+\{\s*([^,\s]+)\s*,/g)].map((m) => m[1]);
-      })
-      .catch(() => {});
-  }, [path, bibName, savedContent]);
+    let files: string[] = [];
+    if (project) {
+      files = project.files
+        .filter((f) => f.toLowerCase().endsWith(".bib"))
+        .map((f) => fullPath(project.root, f));
+    } else if (path && bibName) {
+      files = [`${folderOf(path)}${sepOf(path)}${bibName}.bib`];
+    }
+    Promise.all(files.map((f) => invoke<string>("open_file", { path: f }).catch(() => ""))).then(
+      (texts) => {
+        bibKeys.current = [...texts.join("\n").matchAll(/@\w+\{\s*([^,\s]+)\s*,/g)].map((m) => m[1]);
+      },
+    );
+  }, [project, path, bibName, savedContent]);
 
   // Ask before closing with unsaved work
   useEffect(() => {
@@ -200,6 +226,16 @@ export default function App() {
         setPath(target);
         setSavedContent(content);
         if (target.endsWith(".tex")) mainTex.current = target;
+        if (project && target !== path) {
+          // Save As: update the file list, or leave the project if saved elsewhere
+          if (inProject(project.root, target) === null) setProject(null);
+          else {
+            const [, files] = await invoke<[string, string[], string | null]>("open_folder", {
+              path: project.root,
+            });
+            setProject({ ...project, files });
+          }
+        }
         setStatus("Saved");
         return target;
       } catch (e) {
@@ -208,15 +244,15 @@ export default function App() {
         return null;
       }
     },
-    [path, content],
+    [path, content, project],
   );
 
-  const show = (file: string | null, text: string) => {
+  const show = (file: string | null, text: string, keepError = false) => {
     setPath(file);
     setContent(text);
     setSavedContent(text);
     setDocId((id) => id + 1);
-    setError("");
+    if (!keepError) setError("");
   };
 
   const canDiscard = async () => !dirtyRef.current || (await confirm("Discard unsaved changes?"));
@@ -224,6 +260,7 @@ export default function App() {
   const newFile = useCallback(async () => {
     if (!(await canDiscard())) return;
     mainTex.current = null;
+    setProject(null);
     show(null, STARTER);
     setPdfUrl(null);
     setStatus("New document");
@@ -235,6 +272,7 @@ export default function App() {
       const selected = await open({ filters, multiple: false });
       if (!selected) return;
       const raw = await invoke<string>("open_file", { path: selected });
+      setProject(null);
       show(selected, raw.replace(/\r\n/g, "\n"));
       if (selected.endsWith(".tex")) {
         mainTex.current = selected;
@@ -247,18 +285,109 @@ export default function App() {
     }
   }, []);
 
+  // Opens a ZIP (command "import_zip") or a folder (command "open_folder")
+  const openProject = async (command: "import_zip" | "open_folder") => {
+    try {
+      if (!(await canDiscard())) return;
+      const picked = await open(
+        command === "import_zip"
+          ? { multiple: false, filters: [{ name: "ZIP", extensions: ["zip"] }] }
+          : { multiple: false, directory: true },
+      );
+      if (!picked) return;
+      setStatus("Opening project...");
+      const [root, files, found] = await invoke<[string, string[], string | null]>(command, {
+        path: picked,
+      });
+      // keep the main file chosen last time
+      let main = found;
+      try {
+        const chosen = localStorage.getItem(`main:${root}`);
+        if (chosen && files.includes(chosen)) main = chosen;
+      } catch {
+        // use the one that was found
+      }
+      const first = main ?? files[0];
+      if (!first) throw `No LaTeX files were found in ${root}`;
+      const raw = await invoke<string>("open_file", { path: fullPath(root, first) });
+      setProject({ root, files, main });
+      show(fullPath(root, first), raw.replace(/\r\n/g, "\n"));
+      setPdfUrl(null);
+      setStatus(`Project folder: ${root}`);
+    } catch (e) {
+      setError(String(e));
+      setStatus("Could not open the project");
+    }
+  };
+
+  // Switches to another file of the project, saving the current one first
+  const openInProject = async (file: string, line = 0) => {
+    if (!project || busy) return;
+    const target = fullPath(project.root, file);
+    if (target === path) {
+      if (line) goToLine(line);
+      return;
+    }
+    try {
+      if (dirtyRef.current && !(await saveFile())) return;
+      const raw = await invoke<string>("open_file", { path: target });
+      pendingLine.current = line;
+      show(target, raw.replace(/\r\n/g, "\n"), line > 0);
+      setStatus(`Opened ${file}`);
+    } catch (e) {
+      setError(String(e));
+      setStatus("Could not open");
+    }
+  };
+
+  const setMainFile = (file: string) => {
+    if (!project) return;
+    setProject({ ...project, main: file });
+    try {
+      localStorage.setItem(`main:${project.root}`, file);
+    } catch {
+      // it just won't be remembered
+    }
+    setStatus(`Main file: ${file}`);
+  };
+
+  // Copies the PDF that was just compiled to a place the user picks
+  const savePdf = async () => {
+    const source = pdfSource.current;
+    if (!source || !pdfUrl) return;
+    try {
+      const name = nameOf(source).replace(/\.tex$/i, "") + ".pdf";
+      const target = await save({
+        filters: [{ name: "PDF", extensions: ["pdf"] }],
+        defaultPath: `${folderOf(source)}${sepOf(source)}${name}`,
+      });
+      if (!target) return;
+      await invoke("copy_pdf", { from: source.replace(/\.tex$/i, ".pdf"), to: target });
+      setStatus(`PDF saved: ${target}`);
+    } catch (e) {
+      setStatus(`Could not save the PDF: ${e}`);
+    }
+  };
+
   const compile = useCallback(async () => {
     if (busy) return;
     setBusy(true);
     try {
       const saved = await saveFile();
       if (!saved) return;
-      // while editing a .bib file, compile the last .tex file
-      const target = saved.endsWith(".tex") ? saved : mainTex.current;
+      // a project always compiles its main file;
+      // otherwise, while editing a .bib file, compile the last .tex file
+      const target =
+        project?.main && inProject(project.root, saved) !== null
+          ? fullPath(project.root, project.main)
+          : saved.endsWith(".tex")
+            ? saved
+            : mainTex.current;
       if (!target) throw "Open a .tex file to compile.";
       setStatus("Compiling...");
       const bytes = await invoke<ArrayBuffer>("compile_tex", { path: target });
       setPdfUrl(URL.createObjectURL(new Blob([bytes], { type: "application/pdf" })));
+      pdfSource.current = target;
       setError("");
       setStatus("Compiled");
     } catch (e) {
@@ -267,7 +396,7 @@ export default function App() {
     } finally {
       setBusy(false);
     }
-  }, [busy, saveFile]);
+  }, [busy, saveFile, project]);
 
   // Auto-compile shortly after typing stops
   useEffect(() => {
@@ -322,7 +451,9 @@ export default function App() {
     });
     if (!picked) return;
     let image = picked.replace(/\\/g, "/");
-    const folder = path ? folderOf(path).replace(/\\/g, "/") + "/" : "";
+    // paths are read from the folder of the file being compiled
+    const base = project?.main ? fullPath(project.root, project.main) : path;
+    const folder = base ? folderOf(base).replace(/\\/g, "/") + "/" : "";
     if (folder && image.startsWith(folder)) image = image.slice(folder.length);
     insertSnippet(
       view,
@@ -339,6 +470,19 @@ export default function App() {
 
   const insert = (template: string) => edit((v) => insertSnippet(v, template));
 
+  const current = project && path ? inProject(project.root, path) : null;
+
+  // The project file that an error points to
+  let errorFile: string | null = null;
+  if (project && problem?.file) {
+    const wanted = problem.file.replace(/\\/g, "/").replace(/^\.\//, "");
+    const mainFolder = project.main?.includes("/") ? folderOf(project.main) + "/" : "";
+    errorFile =
+      project.files.find((f) => f === mainFolder + wanted) ??
+      project.files.find((f) => f.endsWith("/" + wanted) || nameOf(f) === wanted) ??
+      null;
+  }
+
   const menus: Menu[] = [
     {
       name: "File",
@@ -346,8 +490,17 @@ export default function App() {
         { label: "New", keys: "Ctrl+N", run: newFile, off: busy },
         { label: "Open...", keys: "Ctrl+O", run: openFile, off: busy },
         "line",
+        { label: "Import ZIP...", run: () => openProject("import_zip"), off: busy },
+        { label: "Open folder...", run: () => openProject("open_folder"), off: busy },
+        {
+          label: "Set as main file",
+          run: () => current && setMainFile(current),
+          off: !current?.toLowerCase().endsWith(".tex") || current === project?.main,
+        },
+        "line",
         { label: "Save", keys: "Ctrl+S", run: () => saveFile() },
         { label: "Save As...", keys: "Ctrl+Shift+S", run: () => saveFile(true) },
+        { label: "Save PDF...", run: savePdf, off: !pdfUrl || busy },
       ],
     },
     {
@@ -394,7 +547,7 @@ export default function App() {
     {
       name: "View",
       items: [
-        { label: "Outline", checked: showOutline, run: () => setShowOutline(!showOutline) },
+        { label: "Sidebar", checked: showOutline, run: () => setShowOutline(!showOutline) },
         { label: "PDF preview", checked: showPreview, run: () => setShowPreview(!showPreview) },
         "line",
         { label: "Dark theme", checked: dark, run: () => setDark(!dark) },
@@ -411,6 +564,14 @@ export default function App() {
         { label: "Auto-compile", checked: auto, run: () => setAuto(!auto) },
       ],
     },
+    {
+      name: "Help",
+      items: [
+        { label: "Support this project", run: () => openUrl(`${WEBSITE}#support`) },
+        { label: "Website and updates", run: () => openUrl(WEBSITE) },
+        { label: "Report a problem", run: () => openUrl(ISSUES) },
+      ],
+    },
   ];
 
   const columns = [showOutline && "200px", "minmax(0, 1fr)", showPreview && "minmax(0, 1fr)"]
@@ -422,6 +583,9 @@ export default function App() {
       <header>
         <MenuBar menus={menus} />
         <span className="file">{path ?? "Untitled"}{dirty ? " *" : ""}</span>
+        <button className="secondary" onClick={savePdf} disabled={!pdfUrl || busy} title="Save the PDF">
+          Save PDF
+        </button>
         <button className="primary" onClick={compile} disabled={busy} title="Ctrl+Enter">
           {busy ? "Compiling..." : "▶ Compile"}
         </button>
@@ -430,6 +594,24 @@ export default function App() {
       <main style={{ gridTemplateColumns: columns }}>
         {showOutline && (
           <nav>
+            {project && (
+              <>
+                <h4 title={project.root}>Files</h4>
+                {project.files.map((file) => (
+                  <button
+                    key={file}
+                    className={file === current ? "active" : ""}
+                    style={{ paddingLeft: 8 + (file.split("/").length - 1) * 10 }}
+                    onClick={() => openInProject(file)}
+                    title={file === project.main ? `${file} (main file)` : file}
+                  >
+                    {file === project.main ? "★ " : ""}
+                    {nameOf(file)}
+                  </button>
+                ))}
+                <h4>Outline</h4>
+              </>
+            )}
             {headings.length === 0 && <p>Sections and slides appear here.</p>}
             {headings.map((h) => (
               <button
@@ -453,6 +635,11 @@ export default function App() {
             onChange={setContent}
             onCreateEditor={(view) => {
               viewRef.current = view;
+              if (pendingLine.current) {
+                const line = pendingLine.current;
+                pendingLine.current = 0;
+                setTimeout(() => goToLine(line), 0);
+              }
             }}
             onUpdate={(update) => {
               if (!update.selectionSet && !update.docChanged) return;
@@ -470,7 +657,11 @@ export default function App() {
                   <>
                     <h3>{problem.message}</h3>
                     {problem.hint && <p>{problem.hint}</p>}
-                    {problem.line > 0 && path && nameOf(path) === nameOf(problem.file) ? (
+                    {problem.line > 0 && errorFile ? (
+                      <button onClick={() => openInProject(errorFile, problem.line)}>
+                        Go to {errorFile}, line {problem.line}
+                      </button>
+                    ) : problem.line > 0 && path && nameOf(path) === nameOf(problem.file) ? (
                       <button onClick={() => goToLine(problem.line)}>Go to line {problem.line}</button>
                     ) : (
                       problem.line > 0 && <p>In {problem.file}, line {problem.line}</p>

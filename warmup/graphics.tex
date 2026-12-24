@@ -1,0 +1,14 @@
+\documentclass{article}
+\usepackage{amsmath,tikz,pgfplots,siunitx,listings,algorithm,algpseudocode,tcolorbox}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc}
+\pgfplotsset{compat=1.18}
+\begin{document}
+\begin{tikzpicture}\node[draw](a){A};\node[draw,right=of a,diamond](b){B};\draw[-{Stealth}](a)--(b);\end{tikzpicture}
+\begin{tikzpicture}\begin{axis}\addplot{x^2};\end{axis}\end{tikzpicture}
+\SI{3.5}{\metre\per\second}
+\begin{lstlisting}[language=Python]
+print(1)
+\end{lstlisting}
+\begin{algorithm}\caption{A}\begin{algorithmic}\State $x\gets 1$\end{algorithmic}\end{algorithm}
+\begin{tcolorbox}[title=Box]Hi\end{tcolorbox}
+\end{document}

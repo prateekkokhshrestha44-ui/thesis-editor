@@ -1,0 +1,6 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/tectonic"],
+    "resources": { "tex-cache/": "tex-cache/" }
+  }
+}

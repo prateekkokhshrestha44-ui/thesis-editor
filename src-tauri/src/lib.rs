@@ -1,6 +1,9 @@
-use std::path::PathBuf;
+mod project;
+
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tauri::ipc::Response;
+use tauri::Manager;
 
 #[tauri::command]
 fn open_file(path: String) -> Result<String, String> {
@@ -12,12 +15,52 @@ fn save_file(path: String, content: String) -> Result<(), String> {
     std::fs::write(&path, content).map_err(|e| format!("Could not save file: {e}"))
 }
 
-fn run_tectonic(path: String) -> Result<Vec<u8>, String> {
-    let tex = PathBuf::from(&path);
-    let folder = tex.parent().ok_or("The file has no parent folder")?;
+// The installer puts Tectonic next to the app. Fall back to the Path if it is not there.
+fn tectonic_program() -> PathBuf {
+    let name = if cfg!(windows) { "tectonic.exe" } else { "tectonic" };
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|folder| folder.join(name)))
+        .filter(|bundled| bundled.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
 
-    let mut command = Command::new("tectonic");
-    command.arg(&tex).current_dir(folder);
+fn copy_missing(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_missing(&entry.path(), &target)?;
+        } else if !target.exists() {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+// Copies the packages shipped with the installer into a folder the user can write to.
+// Runs once per app version.
+fn prepare_cache(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let cache = app.path().app_cache_dir().ok()?.join("tex-cache");
+    let marker = cache.join(format!("ready-{}", app.package_info().version));
+    let shipped = app.path().resource_dir().ok()?.join("tex-cache");
+    if !marker.exists() && shipped.is_dir() && copy_missing(&shipped, &cache).is_ok() {
+        let _ = std::fs::write(&marker, "");
+    }
+    Some(cache)
+}
+
+fn tectonic(tex: &Path, cache: Option<&Path>, offline: bool) -> Result<std::process::Output, String> {
+    let folder = tex.parent().ok_or("The file has no parent folder")?;
+    let mut command = Command::new(tectonic_program());
+    if offline {
+        command.arg("--only-cached");
+    }
+    command.arg(tex).current_dir(folder);
+    if let Some(cache) = cache {
+        command.env("TECTONIC_CACHE_DIR", cache);
+    }
 
     // Stop a black console window from flashing on Windows
     #[cfg(windows)]
@@ -26,9 +69,26 @@ fn run_tectonic(path: String) -> Result<Vec<u8>, String> {
         command.creation_flags(0x0800_0000);
     }
 
-    let output = command
+    command
         .output()
-        .map_err(|e| format!("Could not start Tectonic. Is it on your Path? ({e})"))?;
+        .map_err(|e| format!("Could not start the LaTeX compiler. Try reinstalling the app. ({e})"))
+}
+
+fn run_tectonic(path: String, cache: Option<PathBuf>) -> Result<Vec<u8>, String> {
+    let tex = PathBuf::from(&path);
+
+    // Try with the packages already on this computer, so it works without internet
+    let mut output = tectonic(&tex, cache.as_deref(), true)?;
+    if !output.status.success() {
+        let log = String::from_utf8_lossy(&output.stderr);
+        // A plain mistake in the document is reported at once. Anything else may be
+        // a missing package, so try again and let the compiler download it.
+        let document_error = log.contains("halted on potentially-recoverable error")
+            && !log.contains("not found");
+        if !document_error {
+            output = tectonic(&tex, cache.as_deref(), false)?;
+        }
+    }
 
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
@@ -38,12 +98,46 @@ fn run_tectonic(path: String) -> Result<Vec<u8>, String> {
 }
 
 #[tauri::command]
-async fn compile_tex(path: String) -> Result<Response, String> {
+async fn compile_tex(app: tauri::AppHandle, path: String) -> Result<Response, String> {
     // Run in the background so the window stays responsive
-    let pdf = tauri::async_runtime::spawn_blocking(move || run_tectonic(path))
-        .await
-        .map_err(|e| e.to_string())??;
+    let pdf = tauri::async_runtime::spawn_blocking(move || {
+        let cache = prepare_cache(&app);
+        run_tectonic(path, cache)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(Response::new(pdf))
+}
+
+#[tauri::command]
+fn copy_pdf(from: String, to: String) -> Result<(), String> {
+    let (from, to) = (PathBuf::from(from), PathBuf::from(to));
+    // copying a file onto itself would empty it
+    if let (Ok(a), Ok(b)) = (from.canonicalize(), to.canonicalize()) {
+        if a == b {
+            return Ok(());
+        }
+    }
+    std::fs::copy(&from, &to)
+        .map(|_| ())
+        .map_err(|e| format!("Could not save the PDF: {e}"))
+}
+
+#[tauri::command]
+async fn import_zip(path: String) -> Result<project::Project, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = project::import_zip(Path::new(&path))?;
+        Ok(project::describe(&root))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_folder(path: String) -> Result<project::Project, String> {
+    tauri::async_runtime::spawn_blocking(move || project::describe(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -51,7 +145,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![open_file, save_file, compile_tex])
+        .invoke_handler(tauri::generate_handler![
+            open_file,
+            save_file,
+            compile_tex,
+            import_zip,
+            open_folder,
+            copy_pdf
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
