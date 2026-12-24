@@ -145,6 +145,8 @@ export default function App() {
   const [fontSize, setFontSize] = useSetting("fontSize", 14);
   const [lineWrap, setLineWrap] = useSetting("lineWrap", true);
   const [showOutline, setShowOutline] = useSetting("outline", true);
+  const [adding, setAdding] = useState<"menu" | "tex" | "bib" | null>(null);
+  const [newName, setNewName] = useState("");
   const [showPreview, setShowPreview] = useSetting("preview", true);
   const [auto, setAuto] = useSetting("autoCompile", false);
 
@@ -352,7 +354,7 @@ export default function App() {
   };
 
   // Reads the position data the compiler wrote next to the PDF
-  const loadSync = async (target: string) => {
+  const loadSync = async (target: string): Promise<boolean> => {
     try {
       const bytes = new Uint8Array(await invoke<ArrayBuffer>("read_synctex", { path: target }));
       const zipped = bytes[0] === 0x1f && bytes[1] === 0x8b;
@@ -362,8 +364,10 @@ export default function App() {
           ).text()
         : new TextDecoder().decode(bytes);
       sync.current = { data: parseSynctex(text), folder: folderOf(target) };
+      return true;
     } catch {
       sync.current = null; // the PDF still works, only jumping does not
+      return false;
     }
   };
 
@@ -410,7 +414,9 @@ export default function App() {
     const known = sync.current;
     if (!known || !pdfData) return setStatus("Compile first, then jump to the PDF");
     if (!path) return;
-    const spot = forward(known.data, tagsOf(known.data, path, known.folder), cursor.line);
+    const view = viewRef.current;
+    const line = view ? view.state.doc.lineAt(view.state.selection.main.head).number : cursor.line;
+    const spot = forward(known.data, tagsOf(known.data, path, known.folder), line);
     if (!spot) return setStatus("This line does not appear in the PDF");
     setMarker({ ...spot, id: Date.now() });
   };
@@ -432,11 +438,11 @@ export default function App() {
       if (!target) throw "Open a .tex file to compile.";
       setStatus("Compiling...");
       const bytes = await invoke<ArrayBuffer>("compile_tex", { path: target });
-      await loadSync(target);
+      const jumping = await loadSync(target);
       setPdfData(new Uint8Array(bytes));
       pdfSource.current = target;
       setError("");
-      setStatus("Compiled");
+      setStatus(jumping ? "Compiled" : "Compiled (jumping between code and PDF needs a newer Tectonic)");
     } catch (e) {
       setError(String(e));
       setStatus("Compile failed");
@@ -528,19 +534,32 @@ export default function App() {
     }
   };
 
-  // Copies files into the project folder. Picture files go to its figures folder.
-  const addFiles = async () => {
+  // The project to add files to. A single open file makes its folder the project.
+  const ensureProject = async (): Promise<Project | null> => {
+    if (project) return project;
+    if (!path) {
+      setStatus("Save your file first, then add files next to it");
+      return null;
+    }
+    const [root, files, found] = await invoke<[string, string[], string | null]>("open_folder", {
+      path: folderOf(path),
+    });
+    const here = inProject(root, path);
+    const made = { root, files, main: here && /\.tex$/i.test(here) ? here : found };
+    setProject(made);
+    return made;
+  };
+
+  // Copies files from the computer into the project. Pictures go to its figures folder.
+  const addFiles = async (kind: "image" | "any") => {
+    setAdding(null);
     try {
-      let current = project;
-      if (!current) {
-        if (!path) return setStatus("Save your file first, then add files next to it");
-        const [root, files, found] = await invoke<[string, string[], string | null]>("open_folder", {
-          path: folderOf(path),
-        });
-        const here = inProject(root, path);
-        current = { root, files, main: here && /\.tex$/i.test(here) ? here : found };
-      }
-      const picked = await open({ multiple: true });
+      const current = await ensureProject();
+      if (!current) return;
+      const picked = await open({
+        multiple: true,
+        filters: kind === "image" ? [{ name: "Pictures", extensions: ["png", "jpg", "jpeg", "pdf"] }] : undefined,
+      });
       if (!picked || picked.length === 0) return;
       const [[root, files], added] = await invoke<[[string, string[], string | null], string[]]>(
         "add_files",
@@ -550,6 +569,54 @@ export default function App() {
       setStatus(`Added ${added.join(", ")}`);
     } catch (e) {
       setStatus(`Could not add files: ${e}`);
+    }
+  };
+
+  // Opens the box where the name of a new file is typed
+  const startNew = async (kind: "tex" | "bib") => {
+    try {
+      if (!(await ensureProject())) return;
+      setShowOutline(true);
+      setNewName("");
+      setAdding(kind);
+    } catch (e) {
+      setStatus(`Could not start: ${e}`);
+    }
+  };
+
+  // Makes a new .tex or .bib file in the project and opens it
+  const createFile = async (kind: "tex" | "bib") => {
+    try {
+      const current = await ensureProject();
+      if (!current) return;
+      const clean = newName
+        .trim()
+        .replace(/\\/g, "/")
+        .replace(/^\/+/, "")
+        .split("/")
+        .map((part) => part.replace(/[^\p{L}\p{N}._-]/gu, "_"))
+        .join("/");
+      if (!clean) return setStatus("Type a name for the new file");
+      const file = clean.toLowerCase().endsWith("." + kind) ? clean : `${clean}.${kind}`;
+      if (dirtyRef.current && !(await saveFile())) return;
+      const text = kind === "tex" ? `% ${nameOf(file)}\n` : "";
+      const [root, files] = await invoke<[string, string[], string | null]>("create_file", {
+        root: current.root,
+        file,
+        content: text,
+      });
+      setProject({ ...current, root, files });
+      setAdding(null);
+      show(fullPath(root, file), text);
+      const base = project?.main?.includes("/") ? folderOf(project.main) + "/" : "";
+      const use = file.startsWith(base) ? file.slice(base.length) : file;
+      setStatus(
+        kind === "tex"
+          ? `Created ${file}. To include it, write \\input{${use.replace(/\.tex$/i, "")}} in your document`
+          : `Created ${file}. Use it with \\bibliography{${use.replace(/\.bib$/i, "")}}`,
+      );
+    } catch (e) {
+      setStatus(`Could not create the file: ${e}`);
     }
   };
 
@@ -590,7 +657,10 @@ export default function App() {
         "line",
         { label: "Import ZIP...", run: () => openProject("import_zip"), off: busy },
         { label: "Open folder...", run: () => openProject("open_folder"), off: busy },
-        { label: "Add files to project...", run: addFiles, off: busy },
+        { label: "New LaTeX file in project...", run: () => startNew("tex"), off: busy },
+        { label: "New references file (.bib)...", run: () => startNew("bib"), off: busy },
+        { label: "Add picture from computer...", run: () => addFiles("image"), off: busy },
+        { label: "Add any file from computer...", run: () => addFiles("any"), off: busy },
         {
           label: "Set as main file",
           run: () => current && setMainFile(current),
@@ -698,9 +768,38 @@ export default function App() {
             {project && (
               <>
                 <h4 title={project.root}>Files</h4>
-                <button className="add" onClick={addFiles}>
-                  + Add files
+                <button className="add" onClick={() => setAdding(adding ? null : "menu")}>
+                  + Add to project
                 </button>
+                {adding === "menu" && (
+                  <div className="addmenu">
+                    <button onClick={() => startNew("tex")}>New .tex file</button>
+                    <button onClick={() => startNew("bib")}>New .bib file</button>
+                    <button onClick={() => addFiles("image")}>Add a picture...</button>
+                    <button onClick={() => addFiles("any")}>Add any file...</button>
+                  </div>
+                )}
+                {(adding === "tex" || adding === "bib") && (
+                  <form
+                    className="addmenu"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      createFile(adding);
+                    }}
+                  >
+                    <label>
+                      Name of the new .{adding} file
+                      <input
+                        autoFocus
+                        value={newName}
+                        onChange={(e) => setNewName(e.target.value)}
+                        placeholder={adding === "tex" ? "chapters/results" : "references"}
+                      />
+                    </label>
+                    <button type="submit">Create</button>
+                    <button type="button" onClick={() => setAdding(null)}>Cancel</button>
+                  </form>
+                )}
                 {project.files.map((file) => (
                   <button
                     key={file}
@@ -737,7 +836,7 @@ export default function App() {
             ))}
           </nav>
         )}
-        <section className="editor" style={{ fontSize }}>
+        <section className="editor" style={{ fontSize }} onDoubleClick={jumpToPdf}>
           <CodeMirror
             key={docId}
             value={content}

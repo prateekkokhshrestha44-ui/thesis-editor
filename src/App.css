@@ -277,3 +277,18 @@ nav button.add {
   color: var(--soft);
   text-align: center;
 }
+
+.addmenu {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 8px 8px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.addmenu label { display: flex; flex-direction: column; gap: 4px; color: var(--soft); }
+.addmenu input { padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--text); }
+.addmenu button { text-align: left; }

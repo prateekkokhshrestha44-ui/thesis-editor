@@ -175,6 +175,17 @@ async fn add_files(root: String, paths: Vec<String>) -> Result<(project::Project
 }
 
 #[tauri::command]
+async fn create_file(root: String, file: String, content: String) -> Result<project::Project, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = PathBuf::from(root);
+        project::create_file(&root, &file, &content)?;
+        Ok(project::describe(&root))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn open_folder(path: String) -> Result<project::Project, String> {
     tauri::async_runtime::spawn_blocking(move || project::describe(Path::new(&path)))
         .await
@@ -194,7 +205,8 @@ pub fn run() {
             open_folder,
             copy_pdf,
             read_synctex,
-            add_files
+            add_files,
+            create_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

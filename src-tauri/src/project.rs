@@ -189,3 +189,20 @@ pub fn add_files(root: &Path, paths: &[String]) -> Result<Vec<String>, String> {
     }
     Ok(added)
 }
+
+// Makes a new, empty-ish file inside the project (folders are created as needed)
+pub fn create_file(root: &Path, file: &str, content: &str) -> Result<(), String> {
+    let relative = Path::new(file);
+    let plain = relative.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if file.is_empty() || !plain || relative.is_absolute() {
+        return Err("That file name is not allowed.".into());
+    }
+    let target = root.join(relative);
+    if target.exists() {
+        return Err(format!("{file} already exists in the project."));
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create a folder: {e}"))?;
+    }
+    std::fs::write(&target, content).map_err(|e| format!("Could not create the file: {e}"))
+}
