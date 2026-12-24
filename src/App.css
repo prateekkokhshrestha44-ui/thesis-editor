@@ -269,3 +269,11 @@ header button.secondary:disabled { opacity: 0.45; cursor: default; }
   0%, 60% { opacity: 1; }
   100% { opacity: 0; }
 }
+
+nav button.add {
+  margin: 0 8px 6px;
+  width: calc(100% - 16px);
+  border: 1px dashed var(--soft);
+  color: var(--soft);
+  text-align: center;
+}

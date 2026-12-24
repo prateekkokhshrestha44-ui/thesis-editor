@@ -34,6 +34,9 @@ Start writing here.
 const WEBSITE = "https://prateekkokhshrestha44-ui.github.io/thesis-editor-download/";
 const ISSUES = "https://github.com/prateekkokhshrestha44-ui/thesis-editor-download/issues";
 
+const isText = (file: string) => /\.(tex|bib|sty|cls|bst|txt|md|csv)$/i.test(file);
+const isImage = (file: string) => /\.(png|jpe?g|pdf)$/i.test(file);
+
 const filters = [{ name: "LaTeX", extensions: ["tex", "bib"] }];
 const latex = StreamLanguage.define(stex);
 const folderOf = (file: string) => file.replace(/[\\/][^\\/]*$/, "");
@@ -304,7 +307,7 @@ export default function App() {
       } catch {
         // use the one that was found
       }
-      const first = main ?? files[0];
+      const first = main ?? files.find(isText);
       if (!first) throw `No LaTeX files were found in ${root}`;
       const raw = await invoke<string>("open_file", { path: fullPath(root, first) });
       setProject({ root, files, main });
@@ -495,7 +498,12 @@ export default function App() {
       filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg", "pdf"] }],
     });
     if (!picked) return;
-    let image = picked.replace(/\\/g, "/");
+    placeFigure(view, picked);
+  };
+
+  // Puts a figure with this picture into the document
+  const placeFigure = (view: EditorView, picture: string) => {
+    let image = picture.replace(/\\/g, "/");
     // paths are read from the folder of the file being compiled
     const base = project?.main ? fullPath(project.root, project.main) : path;
     const folder = base ? folderOf(base).replace(/\\/g, "/") + "/" : "";
@@ -510,7 +518,52 @@ export default function App() {
     if (documentClass && !/\\usepackage(\[[^\]]*\])?\{[^}]*graphicx/.test(text)) {
       const at = (documentClass.index ?? 0) + documentClass[0].length;
       view.dispatch({ changes: { from: at, insert: "\n\\usepackage{graphicx}" } });
+    } else if (!documentClass && project?.main) {
+      // in a chapter: the package belongs in the main file
+      invoke<string>("open_file", { path: fullPath(project.root, project.main) })
+        .then((main) => {
+          if (!/graphicx/.test(main)) setStatus("Add \\usepackage{graphicx} to your main file to show pictures");
+        })
+        .catch(() => {});
     }
+  };
+
+  // Copies files into the project folder. Picture files go to its figures folder.
+  const addFiles = async () => {
+    try {
+      let current = project;
+      if (!current) {
+        if (!path) return setStatus("Save your file first, then add files next to it");
+        const [root, files, found] = await invoke<[string, string[], string | null]>("open_folder", {
+          path: folderOf(path),
+        });
+        const here = inProject(root, path);
+        current = { root, files, main: here && /\.tex$/i.test(here) ? here : found };
+      }
+      const picked = await open({ multiple: true });
+      if (!picked || picked.length === 0) return;
+      const [[root, files], added] = await invoke<[[string, string[], string | null], string[]]>(
+        "add_files",
+        { root: current.root, paths: picked },
+      );
+      setProject({ ...current, root, files });
+      setStatus(`Added ${added.join(", ")}`);
+    } catch (e) {
+      setStatus(`Could not add files: ${e}`);
+    }
+  };
+
+  // Clicking a file in the sidebar: text opens, a picture is inserted
+  const useFile = (file: string) => {
+    if (isText(file)) return void openInProject(file);
+    const view = viewRef.current;
+    if (!view) return;
+    if (isImage(file)) {
+      const mainFolder = project?.main?.includes("/") ? folderOf(project.main) + "/" : "";
+      placeFigure(view, project ? fullPath(project.root, file) : file);
+      setStatus(`Inserted ${mainFolder && file.startsWith(mainFolder) ? file.slice(mainFolder.length) : file}`);
+      view.focus();
+    } else setStatus(`${nameOf(file)} is in your project. Use it in your document, for example with \\input.`);
   };
 
   const insert = (template: string) => edit((v) => insertSnippet(v, template));
@@ -537,6 +590,7 @@ export default function App() {
         "line",
         { label: "Import ZIP...", run: () => openProject("import_zip"), off: busy },
         { label: "Open folder...", run: () => openProject("open_folder"), off: busy },
+        { label: "Add files to project...", run: addFiles, off: busy },
         {
           label: "Set as main file",
           run: () => current && setMainFile(current),
@@ -644,15 +698,26 @@ export default function App() {
             {project && (
               <>
                 <h4 title={project.root}>Files</h4>
+                <button className="add" onClick={addFiles}>
+                  + Add files
+                </button>
                 {project.files.map((file) => (
                   <button
                     key={file}
                     className={file === current ? "active" : ""}
                     style={{ paddingLeft: 8 + (file.split("/").length - 1) * 10 }}
-                    onClick={() => openInProject(file)}
-                    title={file === project.main ? `${file} (main file)` : file}
+                    onClick={() => useFile(file)}
+                    title={
+                      file === project.main
+                        ? `${file} (main file)`
+                        : isText(file)
+                          ? file
+                          : isImage(file)
+                            ? `${file} (click to insert into the document)`
+                            : file
+                    }
                   >
-                    {file === project.main ? "★ " : ""}
+                    {file === project.main ? "★ " : isImage(file) ? "🖼 " : isText(file) ? "" : "📎 "}
                     {nameOf(file)}
                   </button>
                 ))}
